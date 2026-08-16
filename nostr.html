@@ -4842,6 +4842,90 @@ body.detail-opening .app{
   .skel-poster::after{ animation:none !important; }
 }
 </style>
+<style id="fix-connection-scroll-and-history">
+/* ============================================================
+   一、左上角面板：滚动只能发生在面板内部
+   ------------------------------------------------------------
+   原来的问题：面板是 overflow-y:auto + max-height，但既没有
+   overscroll-behavior 也没有背景遮罩，页面本身也没锁。于是
+     · 内容滚到头（或者内容本来就不够高）时，滚动会顺着链上去，
+       手指还在面板里，动的却是后面的海报；
+     · 手指落在面板外的任何地方都直接操作了主页。
+   这就是「有时能滑有时滑不动、滑到的是外面海报」的来源。
+   ============================================================ */
+/* z-index 必须低于 .search-bar-row 的 3000。
+   原因：.search-bar-row 上有 isolation:isolate，它自己就是一个层叠上下文，
+   面板写的 z-index:2147483647 只在这个上下文内部有效，对外仍然只算 3000。
+   遮罩之前给了 2147483646，是 .app 里的真实值，于是直接盖在面板上面 ——
+   面板连同它的 backdrop-filter 一起被糊掉，就是那张全屏发虚的截图。 */
+#connectionBackdrop{
+  display:none;position:fixed;inset:0;z-index:2900;
+  background:rgba(6,10,16,.52);
+  -webkit-tap-highlight-color:transparent;
+  /* 吞掉一切手势，别让它们落到后面的海报上 */
+  touch-action:none;overscroll-behavior:none;
+}
+html.connection-open #connectionBackdrop{display:block;}
+/* 分类导航条 z-index 是 4000/4001，比遮罩高。原本靠 body:has(...) 隐藏，
+   但这台 WebView 不一定支持 :has()，所以再用类名兜一层。 */
+html.connection-open #chips-wrapper,
+html.connection-open #chips{
+  opacity:0 !important;visibility:hidden !important;pointer-events:none !important;
+}
+/* 页面本身锁住。position:fixed 而不是 overflow:hidden ——
+   Android WebView 下后者会把已经滚动的页面弹回顶部。 */
+html.connection-open body{
+  position:fixed;left:0;right:0;width:100%;
+  overflow:hidden;overscroll-behavior:none;
+}
+.connection-body.open{
+  /* 原来是 safe+150px / 100dvh-180px，面板被顶得太靠下，
+     上面第一行（身份）会被裁掉。收紧一点，同时留足内部滚动空间。 */
+  top:calc(max(12px, var(--safe-t,0px)) + 64px) !important;
+  max-height:calc(100dvh - max(12px, var(--safe-t,0px)) - 96px) !important;
+  overflow-y:auto !important;
+  overscroll-behavior:contain !important;      /* 滚到头就停，不要传给页面 */
+  -webkit-overflow-scrolling:touch;
+  touch-action:pan-y !important;               /* 明确声明这是条竖滚区域 */
+}
+/* 面板里的输入框/按钮别把竖滑吃掉（外层有 touch-action:manipulation 的强制规则） */
+.connection-body.open .connection-grid,
+.connection-body.open .connection-item,
+.connection-body.open .pan-config,
+.connection-body.open label,
+.connection-body.open .actions{ touch-action:pan-y !important; }
+
+/* ============================================================
+   二、搜索历史
+   ============================================================ */
+.suggest-section{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:6px 10px 4px;font-size:11px;color:var(--muted);
+  letter-spacing:.02em;
+}
+.suggest-section b{font-weight:700;font-size:11px;color:var(--muted);}
+.suggest-clear{
+  border:0;background:transparent;color:var(--muted);
+  font-size:11px;padding:4px 8px;border-radius:999px;cursor:pointer;
+  -webkit-tap-highlight-color:transparent;
+}
+.suggest-clear:hover,.suggest-clear:focus{
+  color:#fff;background:rgba(255,255,255,.12);outline:none;
+}
+/* 一行 = 可点的历史项 + 右侧单条删除按钮。
+   button 不能套 button，所以外面包一层 div。 */
+.suggest-row{display:flex;align-items:center;gap:2px;}
+.suggest-row > .suggest-item{flex:1;min-width:0;}
+.suggest-del{
+  flex:0 0 auto;width:30px;height:30px;margin-right:4px;
+  display:flex;align-items:center;justify-content:center;
+  border:0;background:transparent;color:var(--muted);
+  border-radius:50%;cursor:pointer;-webkit-tap-highlight-color:transparent;
+}
+.suggest-del:hover,.suggest-del:focus{
+  color:#fff;background:rgba(255,255,255,.14);outline:none;
+}
+</style>
 </head>
 <body style="width: 360px; max-width: 360px;">
 
@@ -4849,6 +4933,8 @@ body.detail-opening .app{
 
 
     <div class="search-focus-mask" id="searchFocusMask" aria-hidden="true"></div>
+    <!-- 左上角面板的背景遮罩：吞手势 + 点一下关闭 -->
+    <div id="connectionBackdrop" aria-hidden="true"></div>
 
     <div class="search-bar-row" style="display:flex;align-items:center;gap:8px;position:relative;margin-top:12px;">
       <aside class="connection-dock" id="connectionDock" style="flex-shrink:0;position:relative">
@@ -5849,6 +5935,11 @@ nsec: nsec1txqt27wraggud56ag3rqqxn0rntdj2dca07927hryzks5ejh3nnshjw6rq</p>
       railScroll: {},
       searchItems: [],
       suggestions: { keyword: "", items: [], loading: false, timer: 0, seq: 0, controller: null },
+      // 同步从 localStorage 恢复，界面第一帧就有历史可用
+      searchHistory: (function () {
+        try { return JSON.parse(localStorage.getItem("fm_search_history_v1") || "[]").filter(Boolean).slice(0, 20); }
+        catch (e) { return []; }
+      })(),
       hot: { db: null, dbPromise: null, idb: false, ready: false, items: [], media: new Map(), users: new Map(), ingestQueue: Promise.resolve(), refreshTimer: 0 },
       relay: { connected: 0, published: 0, total: 0, lastOk: 0, lastDone: 0, statuses: {}, subscribeStarted: false, subscribeDone: 0, subscribeFinished: {}, backfillBusy: {}, backfillTimers: {}, backfillCandidates: {}, primaryBackfillRelay: "", fallbackReadyAt: 0, fallbackTimer: 0, fallbackPrefetchTimer: 0 },
       status: {
@@ -6079,6 +6170,7 @@ nsec: nsec1txqt27wraggud56ag3rqqxn0rntdj2dca07927hryzks5ejh3nnshjw6rq</p>
       if (type === "pan") return window.WEBHOME_CONFIG.pan.cacheKey || "fish2018_home_v1_pan_config";
       if (type === "ui") return "fish2018_home_v1_ui_snapshot";
       if (type === "deleteState") return "fish2018_home_v1_delete_state";
+      if (type === "searchHistory") return "fish2018_home_v1_search_history";
       return type;
     }
 
@@ -6152,6 +6244,7 @@ nsec: nsec1txqt27wraggud56ag3rqqxn0rntdj2dca07927hryzks5ejh3nnshjw6rq</p>
       state.pan.config = sanitizePanConfig(saved);
       state.pan.configDirty = false;
       renderPanConfigControls();
+      loadSearchHistory();              // 顺带把搜索历史读进来
     }
 
     async function savePanConfig() {
@@ -7067,9 +7160,47 @@ nsec: nsec1txqt27wraggud56ag3rqqxn0rntdj2dca07927hryzks5ejh3nnshjw6rq</p>
       body.setAttribute("aria-hidden", open ? "false" : "true");
       if (open) disableConnectionTextEditing();
       else if (body.contains(document.activeElement) && toggle) requestAnimationFrame(() => focusRemoteTarget(toggle));
+      setConnectionScrollLock(open);
       fitConnectionPanel();
       scheduleUiSnapshotSave();
     }
+
+    /* 面板打开时把页面钉住，只让面板内部滚。
+       用 position:fixed + 负 top 记住原位置，而不是 overflow:hidden ——
+       Android WebView 下后者会把已经滚动的页面直接弹回顶部。 */
+    var _connLockY = 0;
+    function setConnectionScrollLock(open) {
+      const html = document.documentElement;
+      const on = html.classList.contains("connection-open");
+      if (open === on) return;
+      if (open) {
+        _connLockY = window.scrollY || html.scrollTop || 0;
+        html.classList.add("connection-open");
+        document.body.style.top = (-_connLockY) + "px";
+      } else {
+        html.classList.remove("connection-open");
+        document.body.style.top = "";
+        window.scrollTo(0, _connLockY);
+      }
+    }
+    (function installConnectionPanelGuards() {
+      const backdrop = document.getElementById("connectionBackdrop");
+      if (backdrop) {
+        backdrop.addEventListener("click", (e) => { e.preventDefault(); closeConnectionPanel(); });
+        backdrop.addEventListener("touchmove", (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+      }
+      /* 兜底：这台 WebView 上 overscroll-behavior 不一定守规矩。
+         面板开着时，凡是不在面板内部的 touchmove 一律吞掉；
+         在面板内部但面板已经滚到头的，也吞掉，免得滚动链传到海报上。 */
+      document.addEventListener("touchmove", (e) => {
+        if (!document.documentElement.classList.contains("connection-open")) return;
+        const body = document.getElementById("connectionBody");
+        const inPanel = body && e.target && e.target.closest && e.target.closest("#connectionBody");
+        if (!inPanel) { if (e.cancelable) e.preventDefault(); return; }
+        const room = body.scrollHeight - body.clientHeight;
+        if (room <= 1 && e.cancelable) e.preventDefault();   // 内容压根不够滚
+      }, { passive: false, capture: true });
+    })();
 
     function toggleConnectionPanel(event) {
       if (event) {
@@ -8964,15 +9095,122 @@ nsec: ${state.identity.nsec}` : "身份未就绪";
       return pool.slice(0, count);
     }
 
+    /* -------- 搜索历史 --------
+       存在 sdk().cache 里（和盘搜配置同一套），最多 20 条，最近的在前。 */
+    const SEARCH_HISTORY_MAX = 20;
+    const SEARCH_HISTORY_LS = "fm_search_history_v1";
+    function normHistory(raw) {
+      return Array.isArray(raw)
+        ? raw.map((x) => String(x || "").trim()).filter(Boolean).slice(0, SEARCH_HISTORY_MAX)
+        : [];
+    }
+    /* 双写 localStorage + sdk().cache：
+       前者是同步的，启动第一帧就能拿到，聚焦搜索框时历史立刻在；
+       后者跟盘搜配置同一套存储，原生端清缓存/换设备时行为一致。
+       只靠 cache 的话它是 async 的，而且这台机上写入是否落盘并不保证 ——
+       之前历史一直是空的就是卡在这里。 */
+    function readHistoryLocal() {
+      try { return normHistory(JSON.parse(localStorage.getItem(SEARCH_HISTORY_LS) || "[]")); }
+      catch (e) { return []; }
+    }
+    async function loadSearchHistory() {
+      // 先用同步的那份顶上，别让界面等
+      if (!(state.searchHistory || []).length) state.searchHistory = readHistoryLocal();
+      let saved = null;
+      try { saved = safeJson(await sdk().cache.get(cacheKey("searchHistory")), null); } catch (e) { saved = null; }
+      const fromCache = normHistory(saved);
+      if (fromCache.length) state.searchHistory = fromCache;
+      // 面板正开着的话就地重画一次
+      const panel = $("suggestPanel");
+      const input = $("searchInput");
+      if (panel && panel.classList.contains("open") && input && !input.value.trim()) showHotSuggest();
+    }
+    function persistSearchHistory() {
+      const json = JSON.stringify(state.searchHistory || []);
+      try { localStorage.setItem(SEARCH_HISTORY_LS, json); } catch (e) {}
+      try { Promise.resolve(sdk().cache.set(cacheKey("searchHistory"), json)).catch(() => {}); } catch (e) {}
+    }
+    function pushSearchHistory(keyword) {
+      const kw = String(keyword || "").trim();
+      if (!kw) return;
+      const list = (state.searchHistory || []).filter((x) => x !== kw);
+      list.unshift(kw);
+      state.searchHistory = list.slice(0, SEARCH_HISTORY_MAX);
+      persistSearchHistory();
+    }
+    function removeSearchHistory(keyword) {
+      state.searchHistory = (state.searchHistory || []).filter((x) => x !== keyword);
+      persistSearchHistory();
+    }
+    function clearSearchHistory() {
+      state.searchHistory = [];
+      persistSearchHistory();
+    }
+    /** 构造「搜索历史」那一段：标题行 + 每条带独立删除按钮的行 */
+    function buildHistoryNodes() {
+      const list = state.searchHistory || [];
+      if (!list.length) return [];
+      const nodes = [];
+      const head = document.createElement("div");
+      head.className = "suggest-section";
+      const label = document.createElement("b");
+      label.textContent = "搜索历史";
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "suggest-clear focusable";
+      clearBtn.textContent = "清除全部";
+      clearBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        clearSearchHistory();
+        showHotSuggest();               // 就地重画，面板不关
+      });
+      head.append(label, clearBtn);
+      nodes.push(head);
+
+      const clockSvg = `<svg width="13" height="13" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.6"/><path d="M10 6v4.2l2.8 1.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+      const closeSvg = `<svg width="12" height="12" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>`;
+      list.forEach((kw) => {
+        const row = document.createElement("div");
+        row.className = "suggest-row";
+
+        const button = document.createElement("button");
+        button.className = "suggest-item focusable";
+        button.type = "button";
+        button.setAttribute("role", "option");
+        button.innerHTML = `<span class="suggest-icon">${clockSvg}</span><b>${escapeHtml(kw)}</b><span></span>`;
+        button.addEventListener("click", () => applySearchSuggest(kw));
+
+        const del = document.createElement("button");
+        del.className = "suggest-del focusable";
+        del.type = "button";
+        del.setAttribute("aria-label", "删除这条搜索记录");
+        del.innerHTML = closeSvg;
+        del.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          removeSearchHistory(kw);
+          showHotSuggest();
+        });
+
+        row.append(button, del);
+        nodes.push(row);
+      });
+      return nodes;
+    }
+
     function showHotSuggest() {
       const panel = $("suggestPanel");
       if (!panel) return;
       // 从热搜池中随机抽取 8 条，每次打开面板都会变化
-      const hotItems = pickRandomHotItems(state.hot.items || [], 30, 8);
-      if (!hotItems.length) return;
+      const historyNodes = buildHistoryNodes();
+      // 有历史时热搜少给几条，免得面板太长
+      const hotItems = pickRandomHotItems(state.hot.items || [], 30, historyNodes.length ? 5 : 8);
+      // 以前只要热搜为空就直接 return，历史也跟着看不见了
+      if (!hotItems.length && !historyNodes.length) return;
       closeConnectionPanel();
       const fireIconSvg = `<svg width="13" height="13" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2c0 0-1 3-1 5 0 1.1.9 2 2 2s2-.9 2-2c0 0 2 2 2 5a5 5 0 01-10 0c0-3 2-6 5-10z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" fill="none"/></svg>`;
-      panel.replaceChildren(...hotItems.map((item, idx) => {
+      const hotNodes = hotItems.map((item, idx) => {
         const button = document.createElement("button");
         button.className = "suggest-item focusable";
         button.type = "button";
@@ -8986,7 +9224,15 @@ nsec: ${state.identity.nsec}` : "身份未就绪";
           searchTmdb(item.title);
         });
         return button;
-      }));
+      });
+      const hotHead = document.createElement("div");
+      hotHead.className = "suggest-section";
+      hotHead.innerHTML = "<b>热门搜索</b>";
+      panel.replaceChildren(
+        ...historyNodes,
+        ...(hotNodes.length && historyNodes.length ? [hotHead] : []),
+        ...hotNodes
+      );
       panel.classList.add("open");
       if ($("searchForm")) $("searchForm").classList.add("suggesting");
     }
@@ -9062,6 +9308,7 @@ nsec: ${state.identity.nsec}` : "身份未就绪";
     async function searchTmdb(keyword) {
       const kw = keyword.trim();
       if (!kw) return;
+      pushSearchHistory(kw);
       hideSearchSuggest();
       try {
         setStatus("tmdb", `搜索 ${kw}`);
